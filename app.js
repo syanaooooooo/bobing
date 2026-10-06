@@ -50,7 +50,10 @@ function avatarEmoji(id) {
 /* ── 全局状态 ─────────────────────────────────────────── */
 let S = null;
 let currentTab = 'overview';
-let isAdmin = sessionStorage.getItem('bobing_admin') === '1';
+// 整个 app 都要登录，能进来就是本人 —— 不再有「只读访客」这个角色。
+// 旧版的软密码（admin_hash 存云端 + sessionStorage 记解锁）已拆掉：
+// 它只拦写不拦读，任何人打开网址都能看到全部分账明细。
+const isAdmin = true;
 
 /* ── 种子数据（含题面那张博饼预算表） ─────────────────── */
 function seed() {
@@ -65,7 +68,6 @@ function seed() {
     title: '2026 博饼',
     subtitle: '',
     currency: CURRENCY,
-    admin_hash: '',                 // 首次解锁时设置
     people,
     bobing: {
       // 每个奖等自带购买负责人 buyers = [{person, paid}]，各人金额独立填写
@@ -95,10 +97,6 @@ function money(v) {
 function personName(id) { const p = S.people.find(x => x.id === id); return p ? p.name : '？'; }
 function esc(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 
-async function sha256(str) {
-  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(str));
-  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
-}
 
 /* ── 持久化 + 同步 ────────────────────────────────────── */
 function saveLocal() { localStorage.setItem(LS_KEY, JSON.stringify(S)); }
@@ -113,12 +111,12 @@ async function commit(msg) {
   if (ok) autoBackup();
 }
 
-/* 每日自动备份：当天第一次写入时存一份 bobing_auto_YYYY-MM-DD */
+/* 每日自动备份：当天第一次写入时存一份 auto_YYYY-MM-DD */
 async function autoBackup() {
   const today = new Date().toISOString().slice(0, 10);
   if (localStorage.getItem('bobing_auto_date') === today) return;
   try {
-    await window.saveSnapshot('bobing_auto_' + today, S);
+    await window.saveSnapshot('auto_' + today, S);
     localStorage.setItem('bobing_auto_date', today);
   } catch (e) { console.warn(e); }
 }
@@ -215,6 +213,30 @@ function settle(bal) {
   return txns;
 }
 
+/* ── 结算分组：把几个人捆成一队，内部先抵消，再作为一个整体对外转账 ──
+   每人真实净额（computeBalances）完全不变，分组只影响「谁转给谁」怎么
+   显示、怎么合并转账，不影响记账本身的准确性。 */
+function settlementGroups() { return S.settlement_groups || []; }
+function groupOf(pid) { return settlementGroups().find(g => g.includes(pid)); }
+function groupKey(g) { return 'grp:' + g.join('+'); }
+function labelForKey(key) {
+  if (typeof key === 'string' && key.startsWith('grp:')) return key.slice(4).split('+').map(personName).join('/');
+  return personName(key);
+}
+/* 把个人净额按分组折叠：组内先内部抵消，只留一个合并净额参与结算 */
+function computeGroupedBalances(bal) {
+  const grouped = {};
+  const seen = new Set();
+  settlementGroups().forEach(g => {
+    const valid = g.filter(pid => bal[pid] != null);
+    if (valid.length < 2) return;
+    grouped[groupKey(valid)] = valid.reduce((s, pid) => s + (bal[pid] || 0), 0);
+    valid.forEach(pid => seen.add(pid));
+  });
+  S.people.forEach(p => { if (!seen.has(p.id)) grouped[p.id] = bal[p.id] || 0; });
+  return grouped;
+}
+
 /* ============================================================
    渲染
    ============================================================ */
@@ -224,8 +246,9 @@ function render() {
   sub.textContent = S.subtitle || '';
   sub.classList.toggle('hide', !S.subtitle);
   const lb = document.getElementById('lock-btn');
-  lb.textContent = isAdmin ? '🔓' : '🔒';
-  lb.classList.toggle('unlocked', isAdmin);
+  lb.textContent = '🚪';
+  lb.title = '退出登录';
+  lb.classList.add('unlocked');
 
   const el = document.getElementById('content');
   if (currentTab === 'overview') el.innerHTML = viewOverview();
@@ -238,16 +261,18 @@ function render() {
 /* ── 总览 ─────────────────────────────────────────────── */
 function viewOverview() {
   const bal = computeBalances();
-  const txns = settle(bal);
+  const grouped = computeGroupedBalances(bal);
+  const txns = settle(grouped);
   const total = allItems().reduce((s, it) => s + it.amount, 0);
   const n = S.people.length || 1;
+  const hasGroups = settlementGroups().some(g => g.filter(pid => bal[pid] != null).length >= 2);
 
   const settleHtml = txns.length
     ? txns.map(t => `
         <div class="txn">
-          <span class="who">${esc(personName(t.from))}</span>
+          <span class="who">${esc(labelForKey(t.from))}</span>
           <span class="arrow">→</span>
-          <span class="who">${esc(personName(t.to))}</span>
+          <span class="who">${esc(labelForKey(t.to))}</span>
           <span class="amt">${money(t.amount)}</span>
         </div>`).join('')
     : `<div class="settle-clear">🎊 大家两清，无需转账！</div>`;
@@ -257,9 +282,11 @@ function viewOverview() {
     const cls = v > 0.005 ? 'pos' : v < -0.005 ? 'neg' : 'zero';
     const txt = v > 0.005 ? `+${money(v)}` : v < -0.005 ? `-${money(-v)}` : money(0);
     const label = v > 0.005 ? '应收回' : v < -0.005 ? '需支出' : '已平';
+    const g = groupOf(p.id);
+    const groupTag = g && g.length >= 2 ? `<span class="chip" style="margin-left:6px">🔗 ${esc(g.filter(x => x !== p.id).map(personName).join('/'))}</span>` : '';
     return `<div class="bal-row">
       <span class="avatar" style="background:${avatarColor(p.id)}">${avatarEmoji(p.id)}</span>
-      <span class="nm">${esc(p.name)}</span>
+      <span class="nm">${esc(p.name)}${groupTag}</span>
       <span class="net ${cls}">${txt}<span style="font-size:10px;color:var(--ink-soft);margin-left:4px">${label}</span></span>
     </div>`;
   }).join('');
@@ -269,8 +296,9 @@ function viewOverview() {
 
     <div class="settle-hero">
       <h2>💰 谁转给谁</h2>
-      <div class="hint">按下面转一圈，全场账目一次结清</div>
+      <div class="hint">${hasGroups ? '组队的人先内部抵消，再合并对外转账' : '按下面转一圈，全场账目一次结清'}</div>
       ${settleHtml}
+      ${isAdmin ? `<button class="btn btn-ghost btn-sm" data-act="settlement-groups" style="margin-top:12px;background:rgba(255,255,255,.9)">🔗 结算分组设置</button>` : ''}
     </div>
 
     <div class="stat-row">
@@ -297,7 +325,7 @@ function viewOverview() {
     </div>` : ''}
 
     <div class="readonly-note">
-      ${isAdmin ? '🔓 管理员模式 · 数据已同步云端 ✓' : '👀 只读模式 · 点右上角 🔒 输入密码可编辑'}
+      数据已同步云端 ✓
     </div>`;
 }
 
@@ -357,7 +385,7 @@ function viewBobing() {
       </div>
     </div>
 
-    <div class="readonly-note">${isAdmin ? '点「负责人」这一格可编辑每人具体花了多少 · 改单价/数量即时生效' : '仅管理员可编辑'}</div>`;
+    <div class="readonly-note">点「负责人」这一格可编辑每人具体花了多少 · 改单价/数量即时生效</div>`;
 }
 
 /* ── 账目 ─────────────────────────────────────────────── */
@@ -367,7 +395,7 @@ function viewExpenses() {
     <div class="empty">
       <div class="big">🧾</div>
       <p>还没有其它账目<br>比如「LISHA 订房 60，ABC 请 DE 吃饭」</p>
-      ${isAdmin ? '<button class="btn btn-primary" data-act="add-exp">➕ 记第一笔</button>' : '<div class="readonly-note">点右上角 🔒 解锁后可添加</div>'}
+      ${isAdmin ? '<button class="btn btn-primary" data-act="add-exp">➕ 记第一笔</button>' : ''}
     </div>`;
   return `
     <div class="section-hd"><h2><span>🧾</span>其它账目 <span style="font-size:12px;color:var(--ink-soft)">(${list.length})</span></h2></div>
@@ -455,7 +483,6 @@ function onActionClick(ev) {
   const btn = ev.target.closest('[data-act]');
   if (!btn) return;
   const act = btn.dataset.act, id = btn.dataset.id;
-  if (!isAdmin && act !== '') { /* 只读页里不会渲染写按钮，双保险 */ }
   if (act === 'add-exp') openExpModal(null);
   else if (act === 'edit-exp') openExpModal(S.expenses.find(e => e.id === id));
   else if (act === 'del-exp') { if (confirm('删除这笔账？')) { S.expenses = S.expenses.filter(e => e.id !== id); commit('已删除'); } }
@@ -465,12 +492,13 @@ function onActionClick(ev) {
   else if (act === 'bobing-setup') openBobingSetup();
   else if (act === 'quick-backup') quickBackup();
   else if (act === 'open-backup') openBackupModal();
+  else if (act === 'settlement-groups') openSettlementGroupsModal();
 }
 
 /* ── 立即备份：存一份带时间戳的手动备份 ───────────────── */
 async function quickBackup() {
   try {
-    await window.saveSnapshot('bobing_manual_' + new Date().toISOString(), S);
+    await window.saveSnapshot('manual_' + new Date().toISOString(), S);
     toast('已备份到云端 ✓');
   } catch (e) { toast('备份失败：' + e.message, 3000); }
 }
@@ -479,10 +507,10 @@ async function quickBackup() {
 let _snaps = [];
 function snapMeta(d) { return `${d?.people?.length || 0}人 · ${(d?.expenses?.length || 0)}笔账`; }
 function friendlyName(name) {
-  if (name.startsWith('bobing_slot_')) return '存档位 ' + name.slice(-1);
-  if (name.startsWith('bobing_auto_')) return '每日自动 ' + name.slice('bobing_auto_'.length);
-  if (name.startsWith('bobing_manual_')) return '手动备份';
-  if (name.startsWith('bobing_pre_restore_')) return '恢复前存档';
+  if (name.startsWith('slot_')) return '存档位 ' + name.slice(-1);
+  if (name.startsWith('auto_')) return '每日自动 ' + name.slice('auto_'.length);
+  if (name.startsWith('manual_')) return '手动备份';
+  if (name.startsWith('pre_restore_')) return '恢复前存档';
   return name;
 }
 function fmtTime(iso) {
@@ -520,7 +548,7 @@ async function openBackupModal() {
     const t = ev.target.closest('[data-save-slot],[data-restore],[data-del-snap]');
     if (!t) return;
     if (t.dataset.saveSlot) {
-      try { await window.saveSnapshot('bobing_slot_' + t.dataset.saveSlot, S); toast(`已存入存档位 ${t.dataset.saveSlot} ✓`); await refreshBackupList(); }
+      try { await window.saveSnapshot('slot_' + t.dataset.saveSlot, S); toast(`已存入存档位 ${t.dataset.saveSlot} ✓`); await refreshBackupList(); }
       catch (e) { toast('失败：' + e.message, 3000); }
     } else if (t.dataset.restore) {
       if (confirm('用这份备份覆盖当前数据？\n（会先自动存一份「恢复前」备份，可再撤回）')) await doRestore(t.dataset.restore);
@@ -562,7 +590,7 @@ async function refreshBackupList() {
   const slots = document.getElementById('slots');
   const snaps = document.getElementById('snaps');
   if (slots) slots.innerHTML = [1, 2, 3].map(i => {
-    const s = _snaps.find(x => x.name === 'bobing_slot_' + i);
+    const s = _snaps.find(x => x.name === 'slot_' + i);
     return `<div class="slot-row">
       <div class="slot-info"><b>存档位 ${i}</b><span class="sub-amt">${s ? fmtTime(s.created_at) + ' · ' + snapMeta(s.data) : '空'}</span></div>
       <div class="slot-btns">
@@ -571,7 +599,7 @@ async function refreshBackupList() {
       </div></div>`;
   }).join('');
   if (snaps) {
-    const list = _snaps.filter(x => !x.name.startsWith('bobing_slot_'));
+    const list = _snaps.filter(x => !x.name.startsWith('slot_'));
     snaps.innerHTML = list.length ? list.map(s => `<div class="slot-row">
       <div class="slot-info"><b>${friendlyName(s.name)}</b><span class="sub-amt">${fmtTime(s.created_at)} · ${snapMeta(s.data)}</span></div>
       <div class="slot-btns">
@@ -590,7 +618,7 @@ async function doRestore(name) {
 
 /* 恢复前先存一份安全备份，再用给定数据整体替换当前状态（本地+云端） */
 async function applyRestoredData(data) {
-  try { await window.saveSnapshot('bobing_pre_restore_' + new Date().toISOString(), S); } catch (e) { console.warn(e); }
+  try { await window.saveSnapshot('pre_restore_' + new Date().toISOString(), S); } catch (e) { console.warn(e); }
   S = migrate(data);
   saveLocal();
   await window.saveToCloud(S);
@@ -600,27 +628,7 @@ async function applyRestoredData(data) {
 /* ── 顶栏锁 ───────────────────────────────────────────── */
 document.getElementById('lock-btn').addEventListener('click', onLockClick);
 async function onLockClick() {
-  if (isAdmin) {
-    isAdmin = false; sessionStorage.removeItem('bobing_admin');
-    render(); toast('已锁定 🔒');
-    return;
-  }
-  if (!S.admin_hash) {
-    const pw = prompt('首次设置管理员密码（记牢，用于以后写入）：');
-    if (!pw) return;
-    const pw2 = prompt('再输一次确认：');
-    if (pw !== pw2) { toast('两次不一致'); return; }
-    S.admin_hash = await sha256(pw);
-    isAdmin = true; sessionStorage.setItem('bobing_admin', '1');
-    await commit('管理员密码已设置 🔓');
-    return;
-  }
-  const pw = prompt('输入管理员密码：');
-  if (!pw) return;
-  if (await sha256(pw) === S.admin_hash) {
-    isAdmin = true; sessionStorage.setItem('bobing_admin', '1');
-    render(); toast('已解锁 🔓 可以编辑啦');
-  } else { toast('密码错误 ❌'); }
+  if (confirm('退出登录？这台设备上的数据会一起清掉，云端不受影响。')) logout();
 }
 
 /* ── 底部导航 ─────────────────────────────────────────── */
@@ -880,6 +888,55 @@ function payerRow(p, amt) {
     <input class="amt-in" type="number" inputmode="decimal" placeholder="垫付" value="${on ? amt : ''}"></div>`;
 }
 
+/* ── 结算分组设置：把几个人配成一队，先内部抵消再合并对外转账 ───── */
+function openSettlementGroupsModal() { renderGroupsModal(); }
+function renderGroupsModal() {
+  const groups = settlementGroups();
+  const groupedIds = new Set(groups.flat());
+  const ungrouped = S.people.filter(p => !groupedIds.has(p.id));
+
+  const groupRows = groups.length ? groups.map((g, i) => `
+    <div class="slot-row">
+      <div class="slot-info"><b>${esc(g.map(personName).join(' + '))}</b></div>
+      <div class="slot-btns"><button class="btn btn-danger btn-sm" data-ungroup="${i}">解散</button></div>
+    </div>`).join('') : '<div class="sub-amt" style="padding:8px 2px">还没有分组</div>';
+
+  openModal(`
+    <div class="modal-hd"><h3>🔗 结算分组设置</h3><button class="modal-close" data-close>✕</button></div>
+    <p style="font-size:13px;color:var(--ink-soft);margin:0 0 12px">
+      把几个人（比如一对情侣、一家人）配成一队后，「谁转给谁」会先把队内的钱内部抵消，再合并成一笔对外转账，减少总转账次数。每人的真实余额不受影响，仍按个人准确记录。
+    </p>
+    <div class="field"><label>已配对</label><div class="slot-list" id="sg-groups">${groupRows}</div></div>
+    <div class="field">
+      <label>组一队 <span class="sub">勾选 2 人以上</span></label>
+      <div class="pick-list" id="sg-pick">
+        ${ungrouped.length ? ungrouped.map(p => `<div class="pick" data-pid="${p.id}"><span class="box"></span><span class="nm">${esc(p.name)}</span></div>`).join('') : '<div class="sub-amt" style="padding:8px 2px">所有人都已配对</div>'}
+      </div>
+      ${ungrouped.length ? '<button class="btn btn-teal btn-block" id="sg-make" style="margin-top:10px">组成一队</button>' : ''}
+    </div>`);
+
+  document.getElementById('sg-pick')?.addEventListener('click', ev => {
+    const row = ev.target.closest('.pick'); if (!row) return;
+    const on = !row.classList.contains('on');
+    row.classList.toggle('on', on);
+    row.querySelector('.box').textContent = on ? '✓' : '';
+  });
+  document.getElementById('sg-make')?.addEventListener('click', () => {
+    const picked = [...document.querySelectorAll('#sg-pick .pick.on')].map(r => r.dataset.pid);
+    if (picked.length < 2) { toast('至少选 2 个人才能组队'); return; }
+    S.settlement_groups = [...settlementGroups(), picked];
+    commit('已组队 ✓');
+    renderGroupsModal();
+  });
+  document.getElementById('sg-groups').addEventListener('click', ev => {
+    const btn = ev.target.closest('[data-ungroup]'); if (!btn) return;
+    const i = +btn.dataset.ungroup;
+    S.settlement_groups = settlementGroups().filter((_, idx) => idx !== i);
+    commit('已解散分组');
+    renderGroupsModal();
+  });
+}
+
 /* ── 博饼参与人设置（谁平摊奖金池；各奖购买负责人在「博饼采购」页设置）── */
 function openBobingSetup() {
   const b = S.bobing;
@@ -1010,6 +1067,10 @@ function delPerson(id) {
     if (e.split?.shares) delete e.split.shares[id];
     if (e.split?.exact) delete e.split.exact[id];
   });
+  // 清理结算分组：移除此人，剩不到 2 人的组直接解散
+  S.settlement_groups = (S.settlement_groups || [])
+    .map(g => g.filter(x => x !== id))
+    .filter(g => g.length >= 2);
   commit(`${name} 已移除`);
 }
 
@@ -1038,6 +1099,8 @@ function toast(msg, ms = 1800) {
    v2 中间版本用 prize.buyers = [id, id]（隐含平摊）
    v3 现在用 prize.buyers = [{person, paid}]（各人金额独立填写，不假设平摊） */
 function migrate(data) {
+  if (data) delete data.admin_hash;   // 软密码已废弃，别把旧哈希一直带着
+  if (data && !Array.isArray(data.settlement_groups)) data.settlement_groups = [];
   if (!data?.bobing?.prizes) return data;
   const b = data.bobing;
   const fallback = b.person_in_charge || (b.payers || [])[0]?.person || '';
@@ -1063,6 +1126,9 @@ function migrate(data) {
    启动：本地优先渲染 → 云端拉取覆盖
    ============================================================ */
 async function boot() {
+  // 认证：已登录直接过，没登录会亮出登录界面并在这里等
+  if (typeof waitForAuth === 'function') await waitForAuth();
+
   const local = localStorage.getItem(LS_KEY);
   S = migrate(local ? JSON.parse(local) : seed());
   render();

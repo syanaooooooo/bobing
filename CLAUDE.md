@@ -32,3 +32,26 @@ expense = { id, date, title, category, amount,
 ## 文件
 - index.html / style.css / app.js / sync.js / supabase-config.js
 - 无构建，纯静态
+
+
+## 登录与数据（2026-10-06 改）
+
+- **整个 app 都要登录**（Supabase Auth，邮箱+密码），账号和其它 app 共用一个
+- 数据表：`user_data`，`app='bobing'`、`name='main'`；
+  快照同表 `slot_1/2/3`、`auto_YYYY-MM-DD`、`manual_<ISO>`、`pre_restore_<ISO>`
+  （名字去掉了 `bobing_` 前缀，app 变成独立的列）
+- RLS 策略 `auth.uid() = user_id` —— 没登录读不到任何东西
+
+### 为什么拆掉原来的管理员软密码
+旧版是「输密码解锁才能编辑，否则只读」，哈希（`admin_hash`）存在云端数据里。
+但 `snapshots` 表 anon key 可随意读 —— **软密码只拦写不拦读**：
+任何人打开网址都能看到全部分账明细（谁欠谁多少、参与者姓名）。
+
+现在：
+- `isAdmin` 恒为 `true`（能进来就是本人），不再有「只读访客」这个角色
+- 右上角 🔒 改成 🚪 **退出登录**
+- `sha256()` / `onLockClick` 的密码分支 / `sessionStorage['bobing_admin']` 都删了
+- `migrate()` 里 `delete data.admin_hash`，遗留哈希下次保存就清掉
+
+⚠️ **代价**：想给一起博饼的人看账目，得把账号密码给他们。
+要恢复「不登录也能只读」得另开一张公开表放只读副本，当时权衡后没做。

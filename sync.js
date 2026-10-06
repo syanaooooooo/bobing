@@ -1,15 +1,23 @@
 // sync.js — 博饼分账云端读写
-// 主数据：snapshots 表，name='bobing_main'（与 fitness 的 ft_main 同表不同名）
-// 只有管理员会写；访客只读。单写者，last-write-wins 足够。
+// 表：user_data，app='bobing'、name='main'，RLS 保证只读得到自己的（auth.uid() = user_id）
+//   快照同表：slot_1/2/3（手动存档位）| auto_YYYY-MM-DD（每日自动）| manual_<ISO>
+// 旧版存在共用的 snapshots 表（bobing_ 前缀），anon key 可随意读写 ——
+// 分账明细（谁欠谁多少、参与者姓名）等于公开挂着。
 
-const CLOUD_NAME = 'bobing_main';
+const APP = 'bobing';
+
+async function _uid() {
+  const { data } = await window.sbClient.auth.getUser();
+  return (data && data.user) ? data.user.id : null;
+}
 
 // ─── 从云端加载 ───────────────────────────────────────────────
 async function loadFromCloud() {
+  const uid = await _uid();
+  if (!uid) return null;
   const { data, error } = await window.sbClient
-    .from('snapshots')
-    .select('data')
-    .eq('name', CLOUD_NAME)
+    .from('user_data').select('data')
+    .eq('user_id', uid).eq('app', APP).eq('name', 'main')
     .maybeSingle();
   if (error) { console.warn('云端加载错误:', error.message); return null; }
   return data?.data || null;
@@ -17,37 +25,36 @@ async function loadFromCloud() {
 
 // ─── 保存到云端 ───────────────────────────────────────────────
 async function saveToCloud(payload) {
-  // 先 update，影响 0 行说明记录不存在，改 insert
-  const { data: updated, error: ue } = await window.sbClient
-    .from('snapshots').update({ data: payload }).eq('name', CLOUD_NAME).select('name');
-  if (ue) { console.warn('云端更新失败:', ue.message); return false; }
-  if (!updated || updated.length === 0) {
-    const { error: ie } = await window.sbClient
-      .from('snapshots').insert({ name: CLOUD_NAME, data: payload });
-    if (ie) { console.warn('云端插入失败:', ie.message); return false; }
-  }
+  const uid = await _uid();
+  if (!uid) return false;
+  const { error } = await window.sbClient.from('user_data').upsert(
+    { user_id: uid, app: APP, name: 'main', data: payload, updated_at: new Date().toISOString() },
+    { onConflict: 'user_id,app,name' }
+  );
+  if (error) { console.warn('云端保存失败:', error.message); return false; }
   return true;
 }
 
-// ─── 备份快照 ─────────────────────────────────────────────
-// 命名：bobing_slot_1/2/3（手动存档位）| bobing_auto_YYYY-MM-DD（每日自动）
-//       | bobing_pre_restore_<ISO>（恢复前安全备份）
+// ─── 备份快照 ─────────────────────────────────────────────────
+// name 用短名：slot_1/2/3 | auto_YYYY-MM-DD | manual_<ISO>（app 是独立的列）
 async function saveSnapshot(name, data) {
-  // 存档位 / 每日自动：先删同名，保证唯一不堆积
-  if (name.startsWith('bobing_slot_') || name.startsWith('bobing_auto_')) {
-    await window.sbClient.from('snapshots').delete().eq('name', name);
-  }
-  const { error } = await window.sbClient.from('snapshots').insert({ name, data });
+  const uid = await _uid();
+  if (!uid) throw new Error('没登录');
+  // 唯一键是 (user_id, app, name)，同名直接覆盖，不会像旧版那样堆积
+  const { error } = await window.sbClient.from('user_data').upsert(
+    { user_id: uid, app: APP, name, data, created_at: new Date().toISOString() },
+    { onConflict: 'user_id,app,name' }
+  );
   if (error) throw new Error('备份失败: ' + error.message);
 }
 
-// 加载所有 bobing_ 快照（排除主数据 bobing_main）
+// 加载本 app 的所有快照（排除 main）
 async function loadSnapshots() {
+  const uid = await _uid();
+  if (!uid) return [];
   const { data, error } = await window.sbClient
-    .from('snapshots')
-    .select('id, name, data, created_at')
-    .like('name', 'bobing_%')
-    .neq('name', 'bobing_main')
+    .from('user_data').select('id, name, data, created_at')
+    .eq('user_id', uid).eq('app', APP).neq('name', 'main')
     .order('created_at', { ascending: false });
   if (error) { console.warn('快照加载失败:', error.message); return []; }
   return data || [];
@@ -55,15 +62,21 @@ async function loadSnapshots() {
 
 // 读取单个快照数据
 async function getSnapshot(name) {
+  const uid = await _uid();
+  if (!uid) return null;
   const { data, error } = await window.sbClient
-    .from('snapshots').select('data').eq('name', name).maybeSingle();
+    .from('user_data').select('data')
+    .eq('user_id', uid).eq('app', APP).eq('name', name).maybeSingle();
   if (error) { console.warn('读取快照失败:', error.message); return null; }
   return data?.data || null;
 }
 
 // 删除快照
 async function deleteSnapshot(name) {
-  const { error } = await window.sbClient.from('snapshots').delete().eq('name', name);
+  const uid = await _uid();
+  if (!uid) return;
+  const { error } = await window.sbClient.from('user_data').delete()
+    .eq('user_id', uid).eq('app', APP).eq('name', name);
   if (error) throw new Error('删除失败: ' + error.message);
 }
 
