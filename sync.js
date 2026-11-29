@@ -20,7 +20,15 @@ async function loadFromCloud() {
     .eq('user_id', uid).eq('app', APP).eq('name', 'main')
     .maybeSingle();
   if (error) { console.warn('云端加载错误:', error.message); return null; }
-  return data?.data || null;
+  if (data?.data) return data.data;
+  // 一次性搬家：新表里还没有，就把旧 snapshots 表的 bobing_main 搬过来（之后旧表会被锁掉）
+  const legacy = await window.sbClient.from('snapshots').select('data').eq('name', 'bobing_main').maybeSingle();
+  if (legacy.data?.data) {
+    await saveToCloud(legacy.data.data);
+    console.info('已把旧数据从 snapshots 搬到 user_data');
+    return legacy.data.data;
+  }
+  return null;
 }
 
 // ─── 保存到云端 ───────────────────────────────────────────────
