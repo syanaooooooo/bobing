@@ -8,9 +8,15 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@500;700;900&family=Noto+Sans+SC:wght@400;500;700&family=Rubik:wght@500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="style.css?v=8">
+  <link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
+  <!-- 登录检查完成前显示；卡住或出错时显示原因和重新加载，页面不会空白 -->
+  <div id="boot" class="boot">
+    <p id="boot-msg">加载中…</p>
+    <button id="boot-retry" class="gate-btn" hidden onclick="location.reload()">重新加载</button>
+  </div>
+
   <div id="gate" hidden>
     <form id="gate-form" class="gate-box">
       <h1 class="gate-t">博饼分账</h1>
@@ -69,8 +75,8 @@
 
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <script src="supabase-config.js?v=1"></script>
-  <script src="auth.js?v=1"></script>
+  <script src="auth.js?v=2"></script>
   <script src="sync.js?v=4"></script>
-  <script src="app.js?v=9"></script>
+  <script src="app.js?v=10"></script>
 </body>
 </html>

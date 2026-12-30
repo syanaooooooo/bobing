@@ -9,11 +9,43 @@ const ERR_CN = {
   'Email not confirmed': '这个邮箱还没确认，去 Supabase 后台把它设成 confirmed',
 }
 
+// 登录检查卡住（网络不好、过期登录刷新卡死）或出错时，在页面上说清楚，别留空白
+function bootFail(msg) {
+  const b = document.getElementById('boot')
+  if (!b) return
+  for (const id of ['gate', 'app']) { const el = document.getElementById(id); if (el) el.hidden = true }
+  b.hidden = false
+  document.getElementById('boot-msg').textContent = msg
+  document.getElementById('boot-retry').hidden = false
+}
+function bootDone() { const b = document.getElementById('boot'); if (b) b.hidden = true }
+function bootCrash(e) {
+  console.error(e)
+  bootFail('页面出错了：' + (e && e.message || e) + '。数据在云端，点下面重新加载试试。')
+}
+// 登录检查还没结束时，本站脚本报错也显示出来（不然会一直停在「加载中」）
+window.addEventListener('error', e => {
+  const b = document.getElementById('boot')
+  if (!b || b.hidden || !e.filename || !e.filename.startsWith(location.origin)) return
+  bootCrash(e.error || e.message)
+})
+
 function waitForAuth() {
   return new Promise(resolve => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (!settled) bootFail('登录检查一直没有回应，可能是网络问题。点下面重新加载试试。')
+    }, 10000)
     window.sbClient.auth.getSession().then(({ data }) => {
+      settled = true
+      clearTimeout(timer)
+      bootDone()
       if (data && data.session) { hideGate(); return resolve() }
       showGate(resolve)
+    }).catch(e => {
+      settled = true
+      clearTimeout(timer)
+      bootFail('登录检查出错：' + (e && e.message || e) + '。点下面重新加载试试。')
     })
   })
 }

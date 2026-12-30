@@ -1154,4 +1154,4 @@ document.addEventListener('visibilitychange', async () => {
   }
 });
 
-boot();
+boot().catch(bootCrash);

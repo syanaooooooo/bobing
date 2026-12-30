@@ -462,3 +462,10 @@ body {
 .gate-btn:disabled { opacity:.55; cursor:default; }
 .gate-err { margin:0; min-height:18px; font-size:13px; color:#C2563F; text-align:center; }
 .gate-note { margin:2px 0 0; font-size:11px; line-height:1.7; opacity:.55; }
+
+/* 启动中 / 出错（盖在最上面，页面不会空白） */
+.boot { position:fixed; inset:0; z-index:10000; display:flex; flex-direction:column; align-items:center; justify-content:center; gap:14px;
+  padding:24px; text-align:center; font-size:14px; background:var(--bg, #FDF6EC); }
+.boot[hidden] { display:none !important; }
+.boot p { margin:0; max-width:360px; line-height:1.6; opacity:.7; }
+.boot button { width:auto; padding:10px 24px; }
